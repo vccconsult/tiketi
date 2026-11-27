@@ -6,6 +6,10 @@ import {
 import { emailConfig, sendMail, notifyAssigned } from "../../lib/email.js";
 // Дата по фактура: ГГГГ-ММ-ДД или празно
 const dateOnly = v => { const s = String(v ?? "").trim().slice(0, 10); return /^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(new Date(s)) ? s : ""; };
+// Обявена цена за ремонт: число с до 2 знака след запетаята (в евро); "" – няма; null – грешна
+const priceOf = v => { const s = String(v ?? "").replace(/\s|€|eur|евро|лв\.?/gi, "").replace(",", "."); if (!s) return "";
+  const n = Number(s); return isFinite(n) && n >= 0 && n < 1e6 ? n.toFixed(2) : null; };
+const priceBg = s => s ? Number(s).toLocaleString("bg-BG", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " €" : "";
 const bgDate = s => s ? s.split("-").reverse().join(".") : "";
 const validEmail = e => !e || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
 
@@ -111,7 +115,9 @@ function mapTickets(rows, logs, files) {
     id: sid(t.id), no: t.id, title: t.title, description: t.description, company: sid(t.company_id), site: t.site,
     department: sid(t.department_id), category: t.category, priority: t.priority,
     kind: t.kind || "ticket", clientName: t.client_name || "", product: t.product || "", serial: t.serial || "",
-    replaced: t.replaced === null || t.replaced === undefined ? "" : (t.replaced ? "yes" : "no"), newSerial: t.new_serial || "", invoiceDate: t.invoice_date || "", sentDate: t.sent_date || "",
+    replaced: t.replaced === null || t.replaced === undefined ? "" : (t.replaced ? "yes" : "no"), newSerial: t.new_serial || "", invoiceDate: t.invoice_date || "", sentDate: t.sent_date || "", repairPrice: t.repair_price || "",
+    clientNotified: t.client_notified === null || t.client_notified === undefined ? "" : (t.client_notified ? "yes" : "no"), notifiedAt: t.notified_at || "",
+    priceDecision: t.price_decision || "", priceDecidedAt: t.price_decided_at || "",
     issued: !!t.issued, issueDoc: t.issue_doc || "", status: t.status, reporter: sid(t.reporter_id), assignee: sid(t.assignee_id),
     createdAt: t.created_at, updatedAt: t.updated_at, log: [], files: [],
   });
@@ -414,6 +420,18 @@ const ROUTES = {
       fields.push({ f: "invoice_date", l: "Дата по фактура", from: bgDate(old.invoice_date), to: bgDate(inv) });
       stm.push(env.DB.prepare("UPDATE tickets SET invoice_date = ? WHERE id = ?").bind(inv, id));
     }
+    // След връщане от ремонт: обявена цена и дали клиентът е уведомен
+    if (kind === "repair" && (body.repairPrice !== undefined || body.clientNotified !== undefined)) {
+      const price = body.repairPrice === undefined ? (old.repair_price || "") : priceOf(body.repairPrice);
+      if (price === null) fail("Цената трябва да е число, напр. 120 или 85,50.");
+      const cn = body.clientNotified === undefined ? old.client_notified : body.clientNotified === "yes" ? 1 : body.clientNotified === "no" ? 0 : null;
+      const yn = v => v === null || v === undefined ? "—" : (v ? "Да" : "Не");
+      if (price !== (old.repair_price || "")) fields.push({ f: "repair_price", l: "Обявена цена за ремонт", from: priceBg(old.repair_price), to: priceBg(price) });
+      if ((old.client_notified ?? null) !== (cn ?? null)) fields.push({ f: "client_notified", l: "Клиентът е уведомен", from: yn(old.client_notified), to: yn(cn) });
+      if (price !== (old.repair_price || "") || (old.client_notified ?? null) !== (cn ?? null))
+        stm.push(env.DB.prepare("UPDATE tickets SET repair_price = ?, client_notified = ?, notified_at = ? WHERE id = ?")
+          .bind(price, cn ?? null, cn === 1 ? ((old.client_notified === 1 && old.notified_at) || now) : "", id));
+    }
     if (kind === "repair" && !!old.issued !== !!f.issued)
       fields.push({ f: "issued", l: "Изписано ново/заместващо към клиента", from: old.issued ? "Да" : "Не", to: f.issued ? `Да${f.issue_doc ? ", документ № " + f.issue_doc : ""}` : "Не" });
     if ((old.department_id || null) !== dept)
@@ -455,6 +473,54 @@ const ROUTES = {
     await env.DB.batch(stm);
     if (to && to !== me.id) await notifyStmt(env, to, id, old.assignee_id ? "transferred" : "assigned", me.id, reason ? { reason } : {}, now).run();
     if (to && to !== me.id) later(notifyAssigned(env, origin, { ticketId: id, toUserId: to, byName: me.name, reason, transferred: !!old.assignee_id }));
+    return json({ ok: true });
+  },
+
+  // „Не е изпратено физически“ – отменя изпращането към Риека: връща предишната стъпка и маха датата
+  "POST tickets/unsend": async ({ env, me, body }) => {
+    const id = parseInt(body.id, 10) || 0;
+    const t = await env.DB.prepare("SELECT kind, status, replaced, issued, sent_date FROM tickets WHERE id = ?").bind(id).first();
+    if (!t || t.kind !== "repair") fail("Ремонтът не съществува.", 404);
+    if (!(t.status === "ssent" || (t.status === "s3400" && t.sent_date))) fail("Изпращането може да се отмени само докато ремонтът чака връщане от Риека.");
+    let prev = t.status;
+    if (t.status === "ssent") {
+      const ev = (await env.DB.prepare("SELECT data FROM ticket_log WHERE ticket_id = ? AND type = 'status' ORDER BY id DESC LIMIT 20").bind(id).all()).results
+        .map(r => { try { return JSON.parse(r.data); } catch { return {}; } }).find(d => d.to === "ssent");
+      prev = ev && REPAIR_STATUSES.includes(ev.from) && ev.from !== "ssent" ? ev.from : (t.replaced && t.issued ? "s3301" : "s3400");
+    }
+    const now = nowIso(), reason = "Не е изпратено физически – изпращането към Риека е отменено" + (t.sent_date ? ` (беше с дата ${bgDate(t.sent_date)})` : "");
+    await env.DB.batch([
+      prev !== t.status
+        ? await log(env, id, me.id, "status", { from: t.status, to: prev, reason }, now)
+        : await log(env, id, me.id, "edit", { fields: [{ f: "sent_date", l: "Дата на изпращане към Риека", from: bgDate(t.sent_date), to: "" }], reason }, now),
+      env.DB.prepare("UPDATE tickets SET status = ?, sent_date = '', updated_at = ? WHERE id = ?").bind(prev, now, id),
+    ]);
+    return json({ ok: true, status: prev });
+  },
+
+  // Обявена цена от Риека и решението на клиента – не е стъпка, появява се след изпращането към Риека
+  "POST tickets/quote": async ({ env, me, body }) => {
+    const id = parseInt(body.id, 10) || 0;
+    const t = await env.DB.prepare("SELECT kind, status, sent_date, repair_price, client_notified, notified_at, price_decision, price_decided_at FROM tickets WHERE id = ?").bind(id).first();
+    if (!t || t.kind !== "repair") fail("Ремонтът не съществува.", 404);
+    if (!t.sent_date && !["ssent", "s1400", "s3300", "s1401"].includes(t.status)) fail("Цената се попълва след изпращането към Риека.");
+    const price = body.price === undefined ? (t.repair_price || "") : priceOf(body.price);
+    if (price === null) fail("Цената трябва да е число, напр. 120 или 85,50.");
+    const cn = body.notified === undefined ? t.client_notified : body.notified === "yes" ? 1 : body.notified === "no" ? 0 : null;
+    const dec = body.decision === undefined ? (t.price_decision || "") : ["accepted", "rejected"].includes(body.decision) ? body.decision : "";
+    if (dec && !price) fail("Първо напишете обявената цена.");
+    const DL = { accepted: "Приета", rejected: "Отхвърлена", "": "—" }, yn = v => v === null || v === undefined ? "—" : (v ? "Да" : "Не");
+    const fields = [];
+    if (price !== (t.repair_price || "")) fields.push({ f: "repair_price", l: "Обявена цена за ремонт", from: priceBg(t.repair_price), to: priceBg(price) });
+    if ((t.client_notified ?? null) !== (cn ?? null)) fields.push({ f: "client_notified", l: "Клиентът е уведомен", from: yn(t.client_notified), to: yn(cn) });
+    if (dec !== (t.price_decision || "")) fields.push({ f: "price_decision", l: "Цената е", from: DL[t.price_decision || ""], to: DL[dec] });
+    if (!fields.length) return json({ ok: true, unchanged: true });
+    const now = nowIso();
+    await env.DB.batch([
+      await log(env, id, me.id, "edit", { fields }, now),
+      env.DB.prepare("UPDATE tickets SET repair_price = ?, client_notified = ?, notified_at = ?, price_decision = ?, price_decided_at = ?, updated_at = ? WHERE id = ?")
+        .bind(price, cn ?? null, cn === 1 ? ((t.client_notified === 1 && t.notified_at) || now) : "", dec, dec ? (dec === t.price_decision && t.price_decided_at ? t.price_decided_at : now) : "", now, id),
+    ]);
     return json({ ok: true });
   },
 
@@ -826,10 +892,10 @@ const ROUTES = {
       (L[l.ticket_id] ||= []).push(`${loc(l.at)} ${U[l.user_id] || "?"}: ${txt}`);
     }
     const q = v => '"' + String(v ?? "").replace(/"/g, '""') + '"';
-    const rows = [["№", "Вид", "Заглавие", "Описание", "Компания / клиент", "Обект", "Продукт", "Сериен №", "Дата по фактура", "Изпратено към Риека", "За замяна", "Нов сериен №", "Изписано ново (3301)", "Документ № 3301", "Отдел", "Категория", "Приоритет", "Статус", "Подал", "Отговорник", "Създаден", "Обновен", "История"].map(q).join(";")];
+    const rows = [["№", "Вид", "Заглавие", "Описание", "Компания / клиент", "Обект", "Продукт", "Сериен №", "Дата по фактура", "Изпратено към Риека", "Обявена цена за ремонт", "Клиентът е уведомен", "Цената е", "За замяна", "Нов сериен №", "Изписано ново (3301)", "Документ № 3301", "Отдел", "Категория", "Приоритет", "Статус", "Подал", "Отговорник", "Създаден", "Обновен", "История"].map(q).join(";")];
     for (const t of tickets.results) rows.push([
       "ТК-" + String(t.id).padStart(4, "0"), t.kind === "repair" ? "Ремонт" : t.kind === "leave" ? "Отпуска" : "Тикет", t.title, t.description, C[t.company_id] || t.client_name || "", t.site,
-      t.product || "", t.serial || "", bgDate(t.invoice_date), bgDate(t.sent_date), t.kind === "repair" ? (t.replaced ? "Да" : "Не") : "", t.new_serial || "", t.kind === "repair" && t.replaced ? (t.issued ? "Да" : "Не") : "", t.issue_doc || "", D[t.department_id] || "", t.category, P[t.priority], S[t.status],
+      t.product || "", t.serial || "", bgDate(t.invoice_date), bgDate(t.sent_date), priceBg(t.repair_price), t.client_notified === null || t.client_notified === undefined ? "" : (t.client_notified ? "Да" : "Не"), { accepted: "Приета", rejected: "Отхвърлена" }[t.price_decision] || "", t.kind === "repair" ? (t.replaced ? "Да" : "Не") : "", t.new_serial || "", t.kind === "repair" && t.replaced ? (t.issued ? "Да" : "Не") : "", t.issue_doc || "", D[t.department_id] || "", t.category, P[t.priority], S[t.status],
       U[t.reporter_id] || "", t.assignee_id ? U[t.assignee_id] || "" : "Неразпределен", loc(t.created_at), loc(t.updated_at), (L[t.id] || []).join("\n"),
     ].map(q).join(";"));
     const day = new Date().toISOString().slice(0, 10);

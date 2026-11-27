@@ -326,3 +326,21 @@ tbody tr[style] td:first-child{box-shadow:inset 6px 0 0 var(--sc)}
 .opt{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 10px}
 .opt .date{font-size:12.5px;color:var(--muted);white-space:nowrap}
 .oprow .opc{margin-top:2px}
+.sb-undo{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;border-top:1px dashed color-mix(in srgb,var(--st-red) 40%,var(--line));padding-top:8px;margin-top:2px}
+/* след връщане от ремонт */
+.retbox{border:2px solid color-mix(in srgb,var(--st-green) 55%,var(--line));border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:10px;background:color-mix(in srgb,var(--st-green) 5%,var(--surface))}
+.retbox .sb-h{color:var(--st-green)}
+.money{display:flex;align-items:center;gap:6px}
+.money input{flex:1;min-width:0;font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}
+.money b{font-size:16px;color:var(--fg);text-transform:none}
+.retl{font-size:12.5px;margin-top:3px}
+.retl .ok{color:var(--st-green);font-weight:600}
+.retl .late{color:var(--st-red);font-weight:600}
+.qbtns{display:flex;flex-wrap:wrap;gap:8px}
+.qb{padding:10px 20px;font-size:15px;font-weight:700;border-radius:10px;border:2px solid var(--line);background:var(--surface);color:var(--fg);cursor:pointer}
+.qb.qok{border-color:var(--st-green);color:var(--st-green)}
+.qb.qno{border-color:var(--st-red);color:var(--st-red)}
+.qb.qok.on{background:var(--st-green);color:#fff}
+.qb.qno.on{background:var(--st-red);color:#fff}
+.qb:disabled{opacity:.6}
+.retl .pend{color:var(--st-orange);font-weight:600}

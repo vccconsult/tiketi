@@ -1,5 +1,12 @@
 "use strict";
-const APP_V="32";   // същата като APP_VERSION в lib/server.js
+const APP_V="35";
+// След връщане от ремонт (1400 / 3300 / 1401): обявена цена и уведомяване на клиента
+const RETURNED=new Set(["s1400","s3300","s1401"]);
+// Панелът „Обявена цена“ се появява след изпращането към Риека (не е стъпка)
+const quoteOpen=t=>t.kind==="repair"&&(t.status==="ssent"||!!t.sentDate||RETURNED.has(t.status));
+const DECL={accepted:"Приета",rejected:"Отхвърлена"};
+const priceTxt=v=>v?Number(v).toLocaleString("bg-BG",{minimumFractionDigits:2,maximumFractionDigits:2})+" €":"";
+const priceIn=v=>v?String(v).replace(".",",").replace(/,00$/,""):"";   // същата като APP_VERSION в lib/server.js
 const STD_STATUSES=[
   {k:"new",l:"Нов",c:"--st-blue"},{k:"work",l:"В работа",c:"--st-orange"},{k:"wait",l:"Чака клиент",c:"--st-red"},
   {k:"done",l:"Решен",c:"--st-green"}];
@@ -324,7 +331,7 @@ function render(){
       <td><div class="ttl">${esc(x.product)}</div><div class="obj mono">SN ${esc(x.serial)}</div><div class="desc">${esc(x.description)}</div></td>
       <td>${esc(clientOf(x))||`<span class="note">—</span>`}${x.invoiceDate?`<div class="obj">фактура ${bgd(x.invoiceDate)}</div>`:""}</td>
       <td>${(()=>{const b=balance(x);return `${x.replaced==="yes"?`<span class="yes">Да</span>`:`<span class="note">Не</span>`}${b?`<div class="chips">${balChip("SW",b.sw,true)}${balChip("MW",b.mw,true)}</div>`:""}${x.replaced==="yes"?(x.issued?`<div class="issued">✓ ново изписано · 3301 № ${esc(x.issueDoc)}</div>`:""):""}`})()}</td>
-      <td>${pill(x.status)}${docLine(x)}${waitHtml(x)}</td><td>${who(x.assignee)}</td><td class="date">${fmt(x.createdAt)}</td></tr>`).join("");
+      <td>${pill(x.status)}${docLine(x)}${waitHtml(x)}${retLine(x)}</td><td>${who(x.assignee)}</td><td class="date">${fmt(x.createdAt)}</td></tr>`).join("");
   }else
   $("#rows").innerHTML=list.map(x=>{if(x.kind==="repair"){const dc=[...new Set(["Ремонт",dname(x.department)].filter(Boolean))].join(" / ");return `<tr tabindex="0" data-id="${esc(x.id)}" style="--sc:var(${st(x.status).c})">
     <td class="no">${tno(x.no)}</td>
@@ -474,6 +481,14 @@ function opsTable(t){
       <div class="note">${r.doc?`${r.k==="ssent"?"товарителница":"док."} № <span class="mono">${esc(r.doc)}</span>`:"без документ №"}${r.sn?` · нов SN <span class="mono">${esc(r.sn)}</span>`:""} · ${r.imp?"импорт":esc(uname(r.by))}</div></div></div>`}).join("")}
   </div>`;
 }
+function retLine(t){
+  if(!quoteOpen(t)||CLOSED.has(t.status)&&!t.repairPrice)return "";
+  const parts=[];
+  if(t.repairPrice){parts.push(`цена <b>${priceTxt(t.repairPrice)}</b>`);
+    parts.push(t.priceDecision==="accepted"?`<span class="ok">✓ приета</span>`:t.priceDecision==="rejected"?`<span class="late">✗ отхвърлена</span>`:`<span class="pend">чака отговор на клиента</span>`)}
+  else parts.push(`<span class="pend">няма обявена цена</span>`);
+  return `<div class="retl">${parts.join(" · ")}</div>`;
+}
 function stockPanel(t){
   const b=balance(t);if(!b)return "";
   const n=nextOp(t),ns=n&&st(n),repl=t.replaced==="yes";
@@ -537,6 +552,8 @@ function ticketForm(t,preset){
         <dt>Приет</dt><dd>${fmt(t.createdAt)} · ${esc(uname(t.reporter))}</dd>
         <dt>Отговорник</dt><dd>${t.assignee?esc(uname(t.assignee)):`<span class="note">свободен в отдела</span>`}</dd>
         <dt>Сега</dt><dd>${pill(t.status)}${(()=>{const n=nextOp(t),o=n&&st(n);return n?`<div class="wait">Чака: ${WAIT[n]}${o.code?` <span class="mono">· ${o.code} ${o.mv}</span>`:""}</div>`:""})()}</dd>
+        ${t.repairPrice?`<dt>Обявена цена</dt><dd><b>${priceTxt(t.repairPrice)}</b>${t.priceDecision?` <span class="ynpill ${t.priceDecision==="accepted"?"y":"n"}">${DECL[t.priceDecision]}</span>${t.priceDecidedAt?` <span class="note">${fmt(t.priceDecidedAt)}</span>`:""}`:` <span class="note">чака отговор на клиента</span>`}</dd>`:""}
+        ${t.clientNotified?`<dt>Клиентът е уведомен</dt><dd>${t.clientNotified==="yes"?`<span class="ynpill y">Да</span>${t.notifiedAt?` <span class="note">${fmt(t.notifiedAt)}</span>`:""}`:t.clientNotified==="no"?`<span class="ynpill n">Не</span>`:`<span class="note">не е отбелязано</span>`}</dd>`:""}
         ${t.sentDate?`<dt>Изпращане към Риека</dt><dd>${bgd(t.sentDate)}${["ssent","s3400","s3301"].includes(t.status)?` · <span class="${daysSince(t.sentDate)>=30?"late":""}">${daysTxt(daysSince(t.sentDate))}</span>`:""}</dd>`:""}
       </dl>
       ${opsTable(t)}
@@ -569,6 +586,22 @@ function ticketForm(t,preset){
         <div class="sb-row"><span class="sb-big">${t.sentDate?bgd(t.sentDate):"—"}</span>${t.sentDate?`<span class="sb-days ${daysSince(t.sentDate)>=30?"late":""}">${daysTxt(daysSince(t.sentDate))}</span>`:""}${curDoc(t)?`<span class="note">документ № <span class="mono">${esc(curDoc(t))}</span></span>`:""}</div>
         <label class="f">Дата на изпращане${dateIn("r_sentedit",t.sentDate,todayStr())}</label>
         <div class="note">Чака връщане от Риека. Поправката на датата се записва с „Запази промените“.</div>
+        ${["ssent","s3400"].includes(t.status)?`<div class="sb-undo"><span class="note">Пратката не е тръгнала?</span><button type="button" class="nob ghost" id="r_unsend">Не е изпратено – отмени изпращането</button></div>`:""}
+      </div>`:""}
+      ${locked&&quoteOpen(t)?`<div class="retbox" id="r_ret">
+        <div class="sb-h">Обявена цена за ремонт</div>
+        <div class="g2">
+          <label class="f">Цена от Риека<span class="money"><input id="r_price" inputmode="decimal" maxlength="12" value="${esc(priceIn(t.repairPrice))}" placeholder="напр. 85,50"><b>€</b></span></label>
+          <div class="f"><span class="flab">Клиентът е уведомен</span><div class="seg yn" role="radiogroup" aria-label="Клиентът е уведомен">
+            <label><input type="radio" name="r_notif" value="yes" ${t.clientNotified==="yes"?"checked":""}><span>Да</span></label>
+            <label><input type="radio" name="r_notif" value="no" ${t.clientNotified==="no"?"checked":""}><span>Не</span></label></div></div>
+        </div>
+        <div class="qbtns">
+          <button type="button" class="qb qsave" id="q_save">Запиши цената</button>
+          <button type="button" class="qb qok ${t.priceDecision==="accepted"?"on":""}" data-dec="accepted">${t.priceDecision==="accepted"?"✓ ":""}Приета</button>
+          <button type="button" class="qb qno ${t.priceDecision==="rejected"?"on":""}" data-dec="rejected">${t.priceDecision==="rejected"?"✗ ":""}Отхвърлена</button>
+        </div>
+        <div class="note">${t.priceDecision?`Клиентът е ${t.priceDecision==="accepted"?"приел":"отхвърлил"} цената${t.priceDecidedAt?" на "+fmt(t.priceDecidedAt):""}. Натиснете отново избрания бутон, за да го махнете.`:"Записва се веднага с бутоните – не е стъпка от процедурата."}</div>
       </div>`:""}
       ${t.issued?`<div class="issued big">✓ Ново/заместващо у-во изписано към клиента · операция 3301 · документ № ${esc(t.issueDoc)}${t.newSerial?` · SN <span class="mono">${esc(t.newSerial)}</span>`:""}</div>`:""}
     </div>`;
@@ -607,6 +640,28 @@ function bindForm(t){
   const kindNow=()=>$("#tf").dataset.kind;
   $("#saveT").onclick=()=>saveTicket(t);
   $("#tf").addEventListener("submit",e=>e.preventDefault());
+  // Обявена цена: записва се веднага (отделно от „Запази промените“)
+  const rq=$("#r_ret");
+  if(rq){
+    const sendQ=async(extra,btn)=>{
+      const pv=$("#r_price").value.replace(/\s|€/g,"").replace(",",".");
+      if(pv&&!(isFinite(Number(pv))&&Number(pv)>=0)){toast("Цената трябва да е число, напр. 120 или 85,50.");$("#r_price").focus();return}
+      if(btn)btn.disabled=true;
+      try{const r=await api("tickets/quote",{id:t.id,price:pv,notified:($("input[name=r_notif]:checked")||{}).value||"",...extra});await refresh();
+        toast(r.unchanged?"Няма промяна":extra.decision==="accepted"?"Цената е приета":extra.decision==="rejected"?"Цената е отхвърлена":"Записано");openTicket(t.id)}
+      catch(e){if(btn)btn.disabled=false;toast(e.message)}
+    };
+    $("#q_save").onclick=e=>sendQ({},e.currentTarget);
+    rq.querySelectorAll("[data-dec]").forEach(b=>b.onclick=()=>sendQ({decision:t.priceDecision===b.dataset.dec?"":b.dataset.dec},b));
+    rq.querySelectorAll("input[name=r_notif]").forEach(r=>r.addEventListener("change",()=>sendQ({},null)));
+    $("#r_price").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();sendQ({},$("#q_save"))}});
+  }
+  const un=$("#r_unsend");
+  if(un)un.onclick=async()=>{
+    if(!un.dataset.sure){un.dataset.sure="1";un.textContent="Потвърди: не е изпратено";setTimeout(()=>{if(un.isConnected){un.textContent="Не е изпратено – отмени изпращането";delete un.dataset.sure}},4000);return}
+    un.disabled=true;
+    try{await api("tickets/unsend",{id:t.id});await refresh();toast(`${tno(t.no)}: изпращането е отменено`);openTicket(t.id)}catch(e){un.disabled=false;toast(e.message)}
+  };
   // standard
   const fillSites=()=>{$("#t_sites").innerHTML=sitesOf($("#t_comp").value).map(s=>`<option value="${esc(s)}">`).join("")};
   fillSites();
@@ -789,7 +844,7 @@ function evHtml(ev,withTicket){
     case"edit":act="редактира "+(ev.fields||[]).map(f=>f.l.toLowerCase()).join(", ");
       body=(ev.fields||[]).map(f=>f.f==="description"
         ?`<details><summary>Виж предишното описание</summary><div>${esc(f.from)||"(празно)"}</div></details>`
-        :`<div class="chg"><span class="note">${esc(f.l)}:</span><span class="old">${esc(f.from)||"—"}</span> → <span>${esc(f.to)||"—"}</span></div>`).join("");break;
+        :`<div class="chg"><span class="note">${esc(f.l)}:</span><span class="old">${esc(f.from)||"—"}</span> → <span>${esc(f.to)||"—"}</span></div>`).join("")+reason;break;
     case"file":act="прикачи файл";body=`<div class="t">${ev.fid&&withTicket===undefined&&(tickets.find(x=>x.log&&x.log.includes(ev))||{files:[]}).files.some(f=>f.id===ev.fid)?`<a href="${fileUrl(ev.fid)}" target="_blank" rel="noopener">${esc(ev.name)}</a>`:esc(ev.name)} <span class="note">${fsize(ev.size||0)}</span></div>`;break;
     case"filedel":act="изтри файл";body=`<div class="t old">${esc(ev.name)}</div>`;break;
     case"import":act="импортира от стара таблица";body=`<div class="chg">${pill(ev.status)}</div>${ev.doc?`<div class="reason">Документ № <span class="mono">${esc(ev.doc)}</span></div>`:""}${ev.file?`<div class="note">${esc(ev.file)}${ev.line?`, ред ${ev.line}`:""}</div>`:""}`;break;
