@@ -1,5 +1,6 @@
 "use strict";
-const APP_V="35";
+const APP_V="37";
+const DATA_V="1";   // формат на локалното копие; сменя се само ако се промени формата на данните
 // След връщане от ремонт (1400 / 3300 / 1401): обявена цена и уведомяване на клиента
 const RETURNED=new Set(["s1400","s3300","s1401"]);
 // Панелът „Обявена цена“ се появява след изпращането към Риека (не е стъпка)
@@ -173,36 +174,37 @@ async function cacheGet(){try{const db=await idb();return await new Promise(res=
 function cacheSave(){
   if(!cursor||!loaded)return;
   clearTimeout(cacheTimer);
-  cacheTimer=setTimeout(async()=>{try{const db=await idb();db.transaction("kv","readwrite").objectStore("kv").put({v:APP_V,uid:me.id,at:Date.now(),me,emailOn,users,companies,departments,maxUsers,tickets,absences,notifs,cursor},"state")}catch(e){}},800);
+  cacheTimer=setTimeout(async()=>{try{const db=await idb();db.transaction("kv","readwrite").objectStore("kv").put({v:DATA_V,uid:me.id,at:Date.now(),me,emailOn,users,companies,departments,maxUsers,tickets,absences,notifs,cursor},"state")}catch(e){}},800);
 }
 function cacheClear(){try{clearTimeout(cacheTimer);idb().then(db=>db.transaction("kv","readwrite").objectStore("kv").delete("state")).catch(()=>{})}catch(e){}}
 // Нова версия на сървъра – презареждаме, но не и докато някой попълва формуляр
 function checkVersion(v){
   if(!v||v===APP_V||!$("#drawer").hidden)return;
   try{const t=+sessionStorage.getItem("tk_reload")||0;if(Date.now()-t<10*60*1000)return;sessionStorage.setItem("tk_reload",String(Date.now()))}catch(e){}
-  cacheClear();setTimeout(()=>location.reload(),300);
+  setTimeout(()=>location.reload(),300);   // локалното копие остава – след презареждането идват само промените
 }
 async function doRefresh(){
   try{
     if(!cursor&&!cacheTried){
       cacheTried=true;
       const c=await cacheGet();
-      if(c&&c.v===APP_V&&c.cursor&&Date.now()-c.at<14*864e5){
-        const d=await api("sync?"+new URLSearchParams({log:c.cursor.log,tomb:c.cursor.tomb,notif:c.cursor.notif,cfg:c.cursor.cfg,abs:c.cursor.abs||"0"}));
+      if(c&&c.v===DATA_V&&c.cursor&&Date.now()-c.at<30*864e5){
+        const d=await api("sync?"+new URLSearchParams({log:c.cursor.log,tomb:c.cursor.tomb,notif:c.cursor.notif,cfg:c.cursor.cfg,abs:c.cursor.abs||"0",rev:c.cursor.rev||""}));
         checkVersion(d.v);
         if(!d.full&&d.u===c.uid){
           me=c.me;emailOn=c.emailOn;users=c.users;companies=c.companies;departments=c.departments;maxUsers=c.maxUsers;
           tickets=c.tickets;absences=c.absences||[];notifs=c.notifs||[];cursor=c.cursor;loaded=true;
           // нататък – като обикновена проверка за промени
-          applySync(d);announce();render();renderBell();cacheSave();
+          if(!d.same)applySync(d);announce();render();renderBell();cacheSave();
           return;
         }
       }
     }
     if(cursor){
-      const q=new URLSearchParams({log:cursor.log,tomb:cursor.tomb,notif:cursor.notif,cfg:cursor.cfg,abs:cursor.abs||"0"});
+      const q=new URLSearchParams({log:cursor.log,tomb:cursor.tomb,notif:cursor.notif,cfg:cursor.cfg,abs:cursor.abs||"0",rev:cursor.rev||""});
       const d=await api("sync?"+q);
       checkVersion(d.v);
+      if(d.same){$("#warn").hidden=true;return}
       if(!d.full){
         if(applySync(d)){announce();render();renderBell();cacheSave()}
         return;
@@ -634,7 +636,9 @@ function openNew(preset){
   if(!preset.department&&ui.view==="repairs"){const r=repairDepts();if(r.length)preset.department=(r.find(d=>d.id===myDept())||r[0]).id}
   ui.openId=null;showDrawer(ticketForm(null,preset));bindForm(null);
 }
-function openTicket(id){const t=tickets.find(x=>x.id===String(id));if(!t)return;ui.openId=t.id;if(t.kind==="leave"){openLeave(t);return}showDrawer(ticketForm(t));bindForm(t)}
+function openTicket(id){const t=tickets.find(x=>x.id===String(id));if(!t)return;ui.openId=t.id;
+  // стар затворен тикет – историята му се зарежда чак сега
+  if(t.partial){api("ticket?id="+encodeURIComponent(t.id)).then(d=>{const i=tickets.findIndex(x=>x.id===t.id);if(i>=0)tickets[i]=d.ticket;cacheSave();if(ui.openId===t.id)openTicket(t.id)}).catch(e=>toast(e.message));return}if(t.kind==="leave"){openLeave(t);return}showDrawer(ticketForm(t));bindForm(t)}
 function bindForm(t){
   const isNew=!t;
   const kindNow=()=>$("#tf").dataset.kind;
@@ -963,10 +967,11 @@ $("#btnUsers").onclick=()=>{
   ui.openId=null;
   showDrawer(`<div class="dh"><h2>Екип (${team().length}/${maxUsers})</h2><button type="button" data-x aria-label="Затвори">✕</button></div>
   <div class="db"><div class="note">${me.isAdmin?"Като администратор добавяте колегите, задавате им парола и можете да деактивирате профил, за да освободите място.":"Потребителите се добавят от администратора."}</div>
-  <div id="teamList"></div><div id="ufBox"></div>${me.isAdmin&&emailOn?`<div class="sect" id="emailBox"><h3>Имейл известия</h3><div class="note">Проверка…</div></div>`:""}</div>
+  <div id="teamList"></div><div id="ufBox"></div>${me.isAdmin?`<div class="sect" id="usageBox"><h3>Използване на базата (Cloudflare D1)</h3><div class="note">Зареждане…</div></div>`:""}${me.isAdmin&&emailOn?`<div class="sect" id="emailBox"><h3>Имейл известия</h3><div class="note">Проверка…</div></div>`:""}</div>
   <div class="df"><div class="r"><button type="button" data-x>Затвори</button></div></div>`);
   drawTeam();
   if(me.isAdmin)loadEmailStatus();
+  if(me.isAdmin)loadUsage();
   $("#teamList").addEventListener("click",e=>{
     const ed=e.target.closest("[data-edit]"), ad=e.target.closest("[data-add]");
     if(!ed&&!ad)return;
@@ -1026,6 +1031,20 @@ $("#btnDepts").onclick=()=>{
   $("#deptList").addEventListener("click",e=>{const b=e.target.closest("[data-dedit]");if(b)edit(dept(b.dataset.dedit))});
 };
 
+// Колко реда е прочела всяка част на системата – за да се вижда кое изразходва дневния лимит
+async function loadUsage(){
+  const box=$("#usageBox");if(!box)return;
+  try{
+    const d=await api("usage"),days=[...new Set(d.rows.map(r=>r.day))].slice(0,3);
+    const nm=k=>({"GET sync":"Проверка за промени (на 30 сек)","GET state":"Пълно зареждане","GET ticket":"Отваряне на стар тикет"}[k]||k);
+    box.innerHTML=`<h3>Използване на базата (Cloudflare D1)</h3><div class="note">Безплатният план позволява ${(d.limit/1e6).toLocaleString("bg-BG")} млн. прочетени реда на ден (UTC). Броенето започва от тази версия.</div>`
+      +(days.length?days.map(day=>{const rs=d.rows.filter(r=>r.day===day),tot=rs.reduce((s,r)=>s+r.rows,0);
+        return `<div class="ugday"><div class="ugh"><b>${bgd(day)}</b><span>${tot.toLocaleString("bg-BG")} реда · ${Math.round(tot/d.limit*1000)/10}% от лимита</span></div>
+          <div class="ugbar"><i style="width:${Math.min(100,tot/d.limit*100)}%"></i></div>
+          <table class="ugt">${rs.slice(0,8).map(r=>`<tr><td>${esc(nm(r.route))}</td><td class="num">${r.req.toLocaleString("bg-BG")} заявки</td><td class="num"><b>${r.rows.toLocaleString("bg-BG")}</b> реда</td></tr>`).join("")}</table></div>`}).join("")
+      :`<div class="note">Още няма данни – ще се появят до минута.</div>`);
+  }catch(e){box.innerHTML=`<h3>Използване на базата</h3><div class="note">${esc(e.message)}</div>`}
+}
 async function loadEmailStatus(){
   const box=$("#emailBox");if(!box)return;
   try{
@@ -1469,5 +1488,9 @@ render();
 refresh().then(()=>{const m=location.hash.match(/^#t-(\d+)$/);if(m){history.replaceState(null,"",location.pathname);const t=tickets.find(x=>x.id===m[1]);if(t){ui.view=t.kind==="repair"?"repairs":"all";render();openTicket(t.id)}else toast("Тикетът не е намерен.")}});
 // Проверка на всеки 30 сек; когато разделът е на заден план – на всеки 60 сек.
 // След собствено действие и при връщане към раздела се проверява веднага.
-let tick=0;setInterval(()=>{tick++;if(document.visibilityState==="visible"||tick%2===0)refresh()},30000);
+// Отпред: на 30 сек; на заден план: на 60 сек; на заден план над 15 мин: на 5 мин
+let tick=0,hiddenAt=0;
+document.addEventListener("visibilitychange",()=>{hiddenAt=document.visibilityState==="visible"?0:Date.now()});
+setInterval(()=>{tick++;if(document.visibilityState==="visible")return refresh();
+  const long=hiddenAt&&Date.now()-hiddenAt>15*60*1000;if(long?tick%10===0:tick%2===0)refresh()},30000);
 document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")refresh()});

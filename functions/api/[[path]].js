@@ -4,6 +4,10 @@ import {
   ABSENCE_TYPES, MANAGER_DEPT, workDays, APP_VERSION,
 } from "../../lib/server.js";
 import { emailConfig, sendMail, notifyAssigned } from "../../lib/email.js";
+import { meterDB, countRequest } from "../../lib/usage.js";
+// Отворени статуси – изброени, за да се ползва индексът по статус
+const OPEN_SQL = "('new','work','wait','s0','s1300','s3400','ssent','s1400','s3301','lv_wait','received','processed','sent','returned')";
+const revStmt = env => env.DB.prepare("SELECT v FROM meta WHERE k = 'rev'");
 // Дата по фактура: ГГГГ-ММ-ДД или празно
 const dateOnly = v => { const s = String(v ?? "").trim().slice(0, 10); return /^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(new Date(s)) ? s : ""; };
 // Обявена цена за ремонт: число с до 2 знака след запетаята (в евро); "" – няма; null – грешна
@@ -13,12 +17,18 @@ const priceBg = s => s ? Number(s).toLocaleString("bg-BG", { minimumFractionDigi
 const bgDate = s => s ? s.split("-").reverse().join(".") : "";
 const validEmail = e => !e || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
 
+const CLOSED_JS = new Set(["done", "closed", "s3300", "s1401", "stocked", "lv_ok", "lv_no", "lv_cancel"]);
+const recentIso = () => new Date(Date.now() - 45 * 864e5).toISOString().replace(/\.\d{3}Z$/, "Z");
 const sid = v => (v === null || v === undefined ? "" : String(v));
 
 export async function onRequest(context) {
-  const { request, env, data } = context;
+  const { request, data } = context;
   const path = new URL(request.url).pathname.replace(/^\/api\//, "");
   const method = request.method;
+  // всяко действие се брои отделно (виж „Използване на базата“ в „Екип“)
+  const key = `${method} ${path.replace(/\d+/g, ":id")}`;
+  countRequest(key);
+  const env = { ...context.env, DB: meterDB(context.env.DB, key) };
   try {
     if (method === "POST") {
       // Защита от заявки от чужди сайтове: изискваме наш заглавен ред и JSON
@@ -270,11 +280,13 @@ const ROUTES = {
   /* ---------- read everything the page needs ---------- */
   // Пълно зареждане – само при отваряне на страницата
   "GET state": async ({ env, me }) => {
+    const rev = String((await revStmt(env).first())?.v || "0");
     const [users, companies, tickets, logs, depts, cats, files, notifs, cur] = await env.DB.batch([
       env.DB.prepare("SELECT id, username, full_name, role, active, department_id, email, notify FROM users ORDER BY id"),
       env.DB.prepare("SELECT * FROM companies ORDER BY name COLLATE NOCASE"),
       env.DB.prepare("SELECT * FROM tickets"),
-      env.DB.prepare("SELECT ticket_id, user_id, at, type, data FROM ticket_log ORDER BY at, id"),
+      // Историята – само на отворените и на променените в последните 45 дни (старите се зареждат при отваряне)
+      env.DB.prepare(`SELECT ticket_id, user_id, at, type, data FROM ticket_log WHERE ticket_id IN (SELECT id FROM tickets WHERE status IN ${OPEN_SQL} UNION SELECT id FROM tickets WHERE updated_at >= ?) ORDER BY at, id`).bind(recentIso()),
       env.DB.prepare("SELECT id, name, form FROM departments ORDER BY name COLLATE NOCASE"),
       env.DB.prepare("SELECT department_id, name FROM categories ORDER BY sort, id"),
       env.DB.prepare("SELECT id, ticket_id, name, type, size, user_id, at FROM files ORDER BY at, id"),
@@ -282,19 +294,44 @@ const ROUTES = {
       cursorStmt(env, me),
     ]);
     const abs = await absStmt(env).all();
+    const withLog = new Set(logs.results.map(l => l.ticket_id)), since = recentIso();
+    const list = mapTickets(tickets.results, logs.results, files.results);
+    for (const t of list) if (!withLog.has(t.no) && CLOSED_JS.has(t.status) && t.updatedAt < since) t.partial = true;
     return json({
       v: APP_VERSION,
       absences: abs.results.map(mapAbs),
       ...cfgPayload(env, me, users, companies, depts, cats),
-      tickets: mapTickets(tickets.results, logs.results, files.results),
+      tickets: list,
       notifications: notifs.results.map(mapNotif),
-      cursor: cursorOf(cur.results[0]),
+      cursor: { ...cursorOf(cur.results[0]), rev },
     });
+  },
+
+  // Пълната история на един тикет (за стари затворени, които не идват при първото зареждане)
+  "GET ticket": async ({ env, request }) => {
+    const id = parseInt(new URL(request.url).searchParams.get("id"), 10) || 0;
+    const [t, l, f] = await env.DB.batch([
+      env.DB.prepare("SELECT * FROM tickets WHERE id = ?").bind(id),
+      env.DB.prepare("SELECT ticket_id, user_id, at, type, data FROM ticket_log WHERE ticket_id = ? ORDER BY at, id").bind(id),
+      env.DB.prepare("SELECT id, ticket_id, name, type, size, user_id, at FROM files WHERE ticket_id = ? ORDER BY at, id").bind(id),
+    ]);
+    if (!t.results.length) fail("Тикетът не съществува.", 404);
+    return json({ ticket: mapTickets(t.results, l.results, f.results)[0] });
+  },
+
+  // Колко реда е прочела всяка част на системата (последните 7 дни) – само за администратора
+  "GET usage": async ({ env, me }) => {
+    needAdmin(me);
+    const r = await env.DB.prepare("SELECT day, route, req, rows FROM usage WHERE day >= date('now', '-7 days') ORDER BY day DESC, rows DESC").all();
+    return json({ rows: r.results, limit: 5000000 });
   },
 
   // Бърза проверка за промени (на всеки 15 сек). Чете само новите редове, не цялата база.
   "GET sync": async ({ env, me, request }) => {
     const q = new URL(request.url).searchParams, n = k => parseInt(q.get(k), 10) || 0;
+    // Нищо не е променено след последната проверка – отговаряме след едно четене
+    const rev = String((await revStmt(env).first())?.v || "0");
+    if (q.get("rev") === rev) return json({ same: true, v: APP_VERSION, u: sid(me.id) });
     const [cur, changed, gone, notifs] = await env.DB.batch([
       cursorStmt(env, me),
       // по първичния ключ – чете само новите записи (DISTINCT би обходил цялата таблица)
@@ -302,7 +339,7 @@ const ROUTES = {
       env.DB.prepare("SELECT ref_id FROM tombstones WHERE id > ? AND kind = 'ticket'").bind(n("tomb")),
       env.DB.prepare("SELECT id, ticket_id, type, by_id, data, at, read FROM notifications WHERE user_id = ? AND id > ? ORDER BY id DESC LIMIT 50").bind(me.id, n("notif")),
     ]);
-    const c = cursorOf(cur.results[0]);
+    const c = { ...cursorOf(cur.results[0]), rev };
     const ids = [...new Set(changed.results.map(r => r.ticket_id))];
     if (changed.results.length > 1000 || ids.length > 300) return json({ full: true, v: APP_VERSION, u: sid(me.id) });          // много промени наведнъж (напр. импорт) – пълно зареждане
     const out = { v: APP_VERSION, u: sid(me.id), cursor: c, deleted: gone.results.map(r => sid(r.ref_id)), notifications: notifs.results.map(mapNotif), tickets: [] };

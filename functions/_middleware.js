@@ -1,4 +1,5 @@
-import { sessionUser, userCount, json, migrateOnce, dbErrorText } from "../lib/server.js";
+import { sessionUser, userCount, json, migrateOnce, dbErrorText, bumpRev, forgetSession } from "../lib/server.js";
+import { meterDB, countRequest, flushUsage } from "../lib/usage.js";
 
 // Страници и адреси, достъпни без вход
 const PUBLIC = [/^\/login(\.html)?$/, /^\/setup(\.html)?$/, /^\/assets\//, /^\/api\/(login|setup|setup-status)$/, /^\/favicon\.ico$/];
@@ -25,17 +26,28 @@ async function handle(context) {
     return new Response("Липсва връзка с базата D1. В Cloudflare: Settings → Bindings → Add → D1 database, с име на променливата DB. После направете нов deploy.", { status: 500, headers: { "Content-Type": "text/plain; charset=utf-8" } });
   }
 
+  // Стиловете, програмата и иконата не ползват базата – подават се направо
+  if (/^\/assets\//.test(path) || path === "/favicon.ico") return withSecurityHeaders(await next());
   await migrateOnce(env);
+  const menv = { ...env, DB: meterDB(env.DB, "вход и проверка на сесията") };
+  countRequest("вход и проверка на сесията");
+  context.waitUntil(flushUsage(env));
   if (PUBLIC.some(r => r.test(path))) return withSecurityHeaders(await next());
 
-  const user = await sessionUser(request, env);
+  const user = await sessionUser(request, menv);
   if (!user) {
     if (path.startsWith("/api/")) return json({ error: "Сесията изтече. Влезте отново." }, 401);
     const to = (await userCount(env)) === 0 ? "/setup" : "/login";
     return Response.redirect(new URL(to, request.url).toString(), 302);
   }
   data.user = user;
-  return withSecurityHeaders(await next());
+  const res = await next();
+  // Записващо действие – увеличаваме брояча на промените, за да го видят другите отворени браузъри
+  if (request.method === "POST" && path.startsWith("/api/") && res.status < 400) {
+    if (path === "/api/logout") forgetSession(user.tokenHash);
+    else if (path !== "/api/notifications/read") { try { await bumpRev(env).run(); } catch {} }
+  }
+  return withSecurityHeaders(res);
 }
 
 function withSecurityHeaders(res) {

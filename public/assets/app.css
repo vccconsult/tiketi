@@ -344,3 +344,10 @@ tbody tr[style] td:first-child{box-shadow:inset 6px 0 0 var(--sc)}
 .qb.qno.on{background:var(--st-red);color:#fff}
 .qb:disabled{opacity:.6}
 .retl .pend{color:var(--st-orange);font-weight:600}
+.ugday{margin-top:10px}
+.ugh{display:flex;justify-content:space-between;gap:8px;font-size:13px}
+.ugbar{height:8px;border-radius:999px;background:var(--surface-2);overflow:hidden;margin:5px 0}
+.ugbar i{display:block;height:100%;background:var(--st-blue)}
+.ugt{width:100%;font-size:12.5px;border-collapse:collapse}
+.ugt td{padding:3px 6px 3px 0;border-top:1px solid var(--line)}
+.ugt .num{text-align:right;white-space:nowrap}
